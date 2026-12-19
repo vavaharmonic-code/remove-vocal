@@ -17,6 +17,7 @@
   const state = {
     songs: [],
     staticMode: false,
+    localOutputs: {}, // songId -> { musicUrl, vocalsUrl, karaokeUrl, karaokeMp3Blob, musicL, musicR, vocalL, vocalR, sampleRate }
     activeTab: "songs",
     searchQuery: "",
     activeSongId: null,
@@ -449,6 +450,22 @@
   }
 
   function loadAudioStems(songId, autoplay = true) {
+    const localOut = state.localOutputs[songId];
+    if (localOut) {
+      state.audioLoadedForId = songId;
+      musicAudio.src = localOut.musicUrl;
+      vocalsAudio.src = localOut.vocalsUrl;
+      musicAudio.load();
+      vocalsAudio.load();
+      updateMixerUI();
+      playerCurrentTime.textContent = "0:00";
+      playerDuration.textContent = "0:00";
+      playerSeekBar.value = "0";
+      paintSliderTrack(playerSeekBar, 0);
+      if (autoplay) playSynchronized();
+      return;
+    }
+
     const bust = Date.now();
     state.audioLoadedForId = songId;
     musicAudio.src = apiUrl(`/api/songs/${encodeURIComponent(songId)}/stem/music?t=${bust}`);
@@ -509,15 +526,97 @@
     loadAudioStems(songId, true);
   }
 
+  function safeMp3Filename(title, suffix) {
+    const base = String(title || "track")
+      .replace(/\.(mp3|wav|m4a|flac|ogg|aac)$/i, "")
+      .replace(/[<>:"/\\|?*]+/g, "")
+      .trim() || "track";
+    return `${base} (${suffix}).mp3`;
+  }
+
+  async function runBrowserVocalRemoval(song, localFile = null) {
+    if (!window.RemoveVocalEngine) {
+      showToast("Audio processor not loaded. Please refresh the page.");
+      return;
+    }
+    if (song.status === "processing") return;
+
+    song.status = "processing";
+    song.progress = 2;
+    song.error = null;
+    song.stage = "Downloading track...";
+    state.activeSongId = song.id;
+    state.isPlaying = false;
+    state.vocalsPct = 0;
+    state.musicPct = 100;
+    updateMixerUI();
+    renderLists();
+    renderPlayerPanel();
+
+    let lastRenderAt = 0;
+    try {
+      const result = await window.RemoveVocalEngine.processTrack({
+        song,
+        localFile,
+        onProgress: (pct, stage) => {
+          song.progress = pct;
+          song.stage = stage || "Removing Vocals / குரல் நீக்கப்படுகிறது...";
+          const now = performance.now();
+          if (now - lastRenderAt > 90 || pct >= 100) {
+            lastRenderAt = now;
+            renderLists();
+            renderPlayerPanel();
+          }
+        },
+      });
+
+      // Revoke old URLs if re-processed
+      const old = state.localOutputs[song.id];
+      if (old) {
+        try {
+          URL.revokeObjectURL(old.musicUrl);
+          URL.revokeObjectURL(old.vocalsUrl);
+          URL.revokeObjectURL(old.karaokeUrl);
+        } catch (_) {}
+      }
+
+      state.localOutputs[song.id] = result;
+      song.status = "ready";
+      song.progress = 100;
+      song.duration = result.duration;
+      song.size_mb = result.sourceSizeMB || song.size_mb;
+      song.output_size_mb = result.outputSizeMB;
+      song.completed_at = Date.now() / 1000;
+      song.error = null;
+
+      renderLists();
+      renderPlayerPanel();
+      if (state.activeSongId === song.id) {
+        loadAudioStems(song.id, false);
+      }
+      showToast(
+        result.isNearMono
+          ? `${song.display_title || song.title} ready! (Near-mono track: light vocal reduction applied)`
+          : `${song.display_title || song.title} is ready (320kbps MP3)!`,
+        4000
+      );
+    } catch (err) {
+      console.error("Browser vocal removal failed:", err);
+      song.status = "failed";
+      song.progress = 0;
+      song.error = err?.message || "Vocal removal failed.";
+      renderLists();
+      renderPlayerPanel();
+      showToast(song.error, 4800);
+    }
+  }
+
   async function handleProcessSong(songId) {
     const song = getSongById(songId);
     if (!song) return;
 
     if (state.staticMode) {
-      showToast(
-        "Connect a Demucs backend to process audio (run setup_and_run.bat locally or deploy Dockerfile & open with ?api=https://your-backend).",
-        5200
-      );
+      await runBrowserVocalRemoval(song, song.localFileObj || null);
       return;
     }
 
@@ -554,7 +653,39 @@
     }
   }
 
-  function triggerDownload(songId, vocals = 0, music = 100) {
+  async function triggerDownload(songId, vocals = 0, music = 100) {
+    const localOut = state.localOutputs[songId];
+    const song = getSongById(songId);
+    if (localOut && song) {
+      const label = vocals === 0 && music === 100
+        ? "Karaoke 320kbps"
+        : `Mix V${vocals}-M${music} 320kbps`;
+      const filename = safeMp3Filename(song.title, label);
+      let blobUrl = localOut.karaokeUrl;
+      let shouldRevoke = false;
+      try {
+        if (!(vocals === 0 && music === 100)) {
+          showToast(`Preparing custom mix (V:${vocals}% / M:${music}%)...`);
+          const mixedBlob = await window.RemoveVocalEngine.exportCustomMixMp3(localOut, vocals, music);
+          blobUrl = URL.createObjectURL(mixedBlob);
+          shouldRevoke = true;
+        } else {
+          showToast("Downloading Karaoke MP3 (320kbps)...");
+        }
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        if (shouldRevoke) setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+      } catch (err) {
+        console.error("Download failed:", err);
+        showToast(err?.message || "Could not export MP3.");
+      }
+      return;
+    }
+
     const url = apiUrl(`/api/songs/${encodeURIComponent(songId)}/download?vocals=${vocals}&music=${music}`);
     const a = document.createElement("a");
     a.href = url;
@@ -570,6 +701,35 @@
   }
 
   async function handleDeleteOutputs(songId) {
+    if (state.staticMode) {
+      const localOut = state.localOutputs[songId];
+      if (localOut) {
+        try {
+          URL.revokeObjectURL(localOut.musicUrl);
+          URL.revokeObjectURL(localOut.vocalsUrl);
+          URL.revokeObjectURL(localOut.karaokeUrl);
+        } catch (_) {}
+        delete state.localOutputs[songId];
+      }
+      const song = getSongById(songId);
+      if (song) {
+        song.status = "default";
+        song.progress = 0;
+        song.output_size_mb = "";
+      }
+      if (state.activeSongId === songId) {
+        stopPlayback();
+        state.activeSongId = null;
+        state.audioLoadedForId = null;
+        musicAudio.removeAttribute("src");
+        vocalsAudio.removeAttribute("src");
+      }
+      showToast("Karaoke output deleted.");
+      renderLists();
+      renderPlayerPanel();
+      return;
+    }
+
     try {
       const res = await fetch(apiUrl(`/api/songs/${encodeURIComponent(songId)}/outputs`), {
         method: "DELETE",
@@ -605,6 +765,23 @@
   }
 
   async function uploadLocalFile(songId, file, autoProcess) {
+    if (state.staticMode) {
+      const song = getSongById(songId);
+      if (!song) return;
+      if (autoProcess) {
+        await runBrowserVocalRemoval(song, file);
+      } else {
+        song.localFileObj = file;
+        song.has_source = true;
+        song.size_mb = window.RemoveVocalEngine
+          ? window.RemoveVocalEngine.formatSizeMB(file.size)
+          : song.size_mb;
+        renderLists();
+        showToast("Audio attached. Tap Remove Vocal to process.");
+      }
+      return;
+    }
+
     const formData = new FormData();
     formData.append("file", file);
     const url = apiUrl(`/api/songs/${encodeURIComponent(songId)}/upload?auto_process=${autoProcess ? "true" : "false"}`);

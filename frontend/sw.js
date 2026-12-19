@@ -1,7 +1,9 @@
-const CACHE_NAME = "remove-vocal-v2";
+const CACHE_NAME = "remove-vocal-v3";
 const STATIC_ASSETS = [
   "/",
   "/static/styles.css",
+  "/static/vendor/lame.min.js",
+  "/static/vocal_engine.js",
   "/static/app.js",
   "/static/icons/icon.svg",
   "/manifest.json"

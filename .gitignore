@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment & local state
+.env
+data/jobs_state.json
+
+# Generated / downloaded media files
+media/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.vercel/

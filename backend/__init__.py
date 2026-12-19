@@ -1,0 +1,1 @@
+"""Remove Vocal backend package."""
